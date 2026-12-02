@@ -1,0 +1,18 @@
+[Unit]
+Description=proxy-keeper Xray HTTP proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/xray run -c /var/lib/proxy-keeper/xray.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/proxy-keeper
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

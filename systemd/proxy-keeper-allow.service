@@ -1,0 +1,13 @@
+[Unit]
+Description=proxy-keeper client allowlist for the proxy port (iptables)
+# After the host firewall services, so our jump ends up first in INPUT.
+After=network-pre.target ufw.service firewalld.service netfilter-persistent.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/proxy-keeper-allow apply
+
+[Install]
+WantedBy=multi-user.target

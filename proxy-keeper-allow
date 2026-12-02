@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Restrict which client IPs may connect to the proxy-keeper HTTP proxy port.
+#
+#   proxy-keeper-allow list                    allowed sources, rule status, connected clients
+#   proxy-keeper-allow add <ip|cidr> [note]    allow an IPv4 address or subnet, then apply
+#   proxy-keeper-allow remove <ip|cidr>        remove it, then apply
+#   proxy-keeper-allow apply                   load the rules from the file (run at boot)
+#   proxy-keeper-allow off                     remove the rules: the port is open to all again
+#   proxy-keeper-allow rules                   print the generated iptables rules, change nothing
+#
+# Only TCP to PORT (from config.env) is filtered, through its own chain PROXY_KEEPER_ALLOW that
+# is jumped to from the top of INPUT. Other ports, chains and the INPUT policy are not touched.
+# Always allowed: 127.0.0.0/8 (local health checks) and 172.16.0.0/12 (Docker bridges).
+# IPv6 (Xray listens dual-stack): only ::1 may connect to the port, everything else is dropped.
+# Clients live in /etc/proxy-keeper/allowed-clients.txt, one "ip-or-cidr  # note" per line.
+# While that file does not exist, nothing is filtered.
+set -euo pipefail
+umask 077
+
+ALLOW_FILE="${PK_ALLOW_FILE:-/etc/proxy-keeper/allowed-clients.txt}"
+CONFIG="${PK_CONFIG:-/etc/proxy-keeper/config.env}"
+LIB_DIR="${PK_LIB_DIR:-/usr/local/lib/proxy-keeper}"
+CHAIN=PROXY_KEEPER_ALLOW
+BUILTIN=(127.0.0.0/8 172.16.0.0/12)
+
+die() { echo "proxy-keeper-allow: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die 'run as root (sudo).'; }
+
+port() {  # PORT exactly as proxy_keeper.py reads it
+  local p
+  p="$(python3 - "$LIB_DIR" "$CONFIG" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import proxy_keeper
+print(proxy_keeper.load_config(sys.argv[2])["PORT"])
+PY
+)" || die "cannot read PORT from $CONFIG"
+  [[ "$p" =~ ^[0-9]+$ ]] && (( p > 0 && p < 65536 )) || die "invalid PORT in $CONFIG: $p"
+  echo "$p"
+}
+
+normalize() {  # IPv4 address or subnet -> canonical form; dies on anything else
+  python3 - "$1" <<'PY' || die "not an IPv4 address or subnet: $1"
+import ipaddress, sys
+try:
+    net = ipaddress.IPv4Network(sys.argv[1], strict=True)
+except ValueError as exc:
+    sys.exit(str(exc))
+if net.prefixlen == 0:
+    sys.exit("0.0.0.0/0 would allow everyone; use 'proxy-keeper-allow off' instead")
+print(net.network_address if net.prefixlen == 32 else net.with_prefixlen)
+PY
+}
+
+entries() {  # first field of every non-comment line, normalized
+  [[ -e "$ALLOW_FILE" ]] || return 0
+  local line src
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    read -r src _ <<< "$line" || true
+    [[ -n "${src:-}" ]] || continue
+    normalize "$src" || exit 1
+  done < "$ALLOW_FILE"
+}
+
+ruleset() {  # $1 = 4|6; restore input. Declaring the chain with --noflush flushes only it.
+  local list src sources
+  if [[ "$1" == 6 ]]; then
+    sources=(::1/128)  # the allowlist is IPv4 only: on IPv6 only localhost may connect
+  else
+    list="$(entries)" || exit 1
+    # shellcheck disable=SC2206
+    sources=("${BUILTIN[@]}" $list)
+  fi
+  echo '*filter'
+  echo ":$CHAIN - [0:0]"
+  for src in "${sources[@]}"; do
+    echo "-A $CHAIN -s $src -j ACCEPT"
+  done
+  echo "-A $CHAIN -j DROP"
+  echo 'COMMIT'
+}
+
+fw() {  # fw 4|6 <iptables args...>
+  local family="$1"
+  shift
+  if [[ "$family" == 6 ]]; then ip6tables "$@"; else iptables "$@"; fi
+}
+
+families() {  # 4, plus 6 when this host has IPv6 netfilter
+  echo 4
+  if command -v ip6tables > /dev/null && ip6tables -S INPUT > /dev/null 2>&1; then echo 6; fi
+}
+
+jump_rule() { echo "INPUT -p tcp -m tcp --dport $1 -j $CHAIN"; }
+
+our_jumps() {  # fw family; every INPUT rule that jumps to our chain
+  fw "$1" -S INPUT | grep -E -- "-j $CHAIN\$" || true
+}
+
+delete_rules() {  # fw family; "-A ..." lines on stdin
+  local rule
+  while IFS= read -r rule; do
+    [[ -n "$rule" ]] || continue
+    # shellcheck disable=SC2086
+    fw "$1" ${rule/#-A /-D }
+  done
+}
+
+chain_exists() { fw "$1" -S "$CHAIN" > /dev/null 2>&1; }
+
+active() {  # fw family, port
+  # shellcheck disable=SC2046
+  chain_exists "$1" && fw "$1" -C $(jump_rule "$2") 2> /dev/null
+}
+
+cmd_rules() {
+  local p; p="$(port)"
+  echo '# IPv4 (iptables-restore --noflush)'
+  ruleset 4
+  echo '# IPv6 (ip6tables-restore --noflush)'
+  ruleset 6
+  echo "# jump in both: -I $(jump_rule "$p")"
+}
+
+cmd_apply() {
+  need_root
+  local p family rules count
+  p="$(port)"
+  if [[ ! -e "$ALLOW_FILE" ]]; then
+    echo "No $ALLOW_FILE: port $p is not filtered. Add a client with: proxy-keeper-allow add <ip>"
+    return 0
+  fi
+  for family in $(families); do
+    rules="$(ruleset "$family")" || exit 1
+    if [[ "$family" == 6 ]]; then
+      ip6tables-restore --noflush <<< "$rules"
+    else
+      iptables-restore --noflush <<< "$rules"
+    fi
+    # shellcheck disable=SC2046
+    fw "$family" -C $(jump_rule "$p") 2> /dev/null || fw "$family" -I $(jump_rule "$p")
+    our_jumps "$family" | { grep -vxF -- "-A $(jump_rule "$p")" || true; } | delete_rules "$family"
+  done
+  count="$(entries | wc -l)"
+  echo "Applied: TCP port $p accepts only localhost, Docker bridges and $count client entr$( ((count == 1)) && echo y || echo ies)."
+}
+
+cmd_off() {
+  need_root
+  local family
+  for family in $(families); do
+    our_jumps "$family" | delete_rules "$family"
+    if chain_exists "$family"; then
+      fw "$family" -F "$CHAIN"
+      fw "$family" -X "$CHAIN"
+    fi
+  done
+  echo "Rules removed: port $(port) is open to every source until the next 'apply' (also at boot)."
+  [[ -e "$ALLOW_FILE" ]] && echo "To keep it open after a reboot, remove $ALLOW_FILE."
+  return 0
+}
+
+cmd_add() {
+  need_root
+  [[ $# -ge 1 ]] || die 'usage: proxy-keeper-allow add <ip|cidr> [note]'
+  local net note list
+  net="$(normalize "$1")" || exit 1
+  shift
+  note="$(tr -d '#\r\n' <<< "$*")"
+  list="$(entries)" || exit 1
+  if grep -qxF -- "$net" <<< "$list"; then
+    echo "$net is already allowed."
+  else
+    [[ -e "$ALLOW_FILE" ]] || install -m 600 /dev/null "$ALLOW_FILE"
+    printf '%s%s\n' "$net" "${note:+  # $note}" >> "$ALLOW_FILE"
+    echo "Added $net."
+  fi
+  cmd_apply
+}
+
+cmd_remove() {
+  need_root
+  [[ $# -eq 1 ]] || die 'usage: proxy-keeper-allow remove <ip|cidr>'
+  local net list tmp line src
+  net="$(normalize "$1")" || exit 1
+  list="$(entries)" || exit 1
+  grep -qxF -- "$net" <<< "$list" || die "$net is not in $ALLOW_FILE."
+  tmp="$(mktemp "$ALLOW_FILE.XXXXXX")"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    src=''
+    read -r src _ <<< "${line%%#*}" || true
+    if [[ -n "$src" ]] && [[ "$(normalize "$src")" == "$net" ]]; then
+      continue
+    fi
+    printf '%s\n' "$line" >> "$tmp"
+  done < "$ALLOW_FILE"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$ALLOW_FILE"
+  echo "Removed $net."
+  cmd_apply
+}
+
+cmd_list() {
+  need_root
+  local p dropped
+  p="$(port)"
+  echo "Proxy port: $p/tcp"
+  if active 4 "$p"; then
+    dropped="$(iptables -nvxL "$CHAIN" | awk '$3 == "DROP" { print $1 }')"
+    echo "Filter: ACTIVE (blocked packets since the rules were loaded: ${dropped:-0})"
+    if [[ "$(families)" == *6* ]] && ! active 6 "$p"; then
+      echo "Warning: the IPv6 rules are missing; run: proxy-keeper-allow apply"
+    fi
+  elif [[ -e "$ALLOW_FILE" ]]; then
+    echo "Filter: NOT ACTIVE although $ALLOW_FILE exists; run: proxy-keeper-allow apply"
+  else
+    echo "Filter: off (no $ALLOW_FILE): every source can connect"
+  fi
+  echo
+  echo 'Always allowed:'
+  echo '  127.0.0.0/8      # localhost (health checks)'
+  echo '  172.16.0.0/12    # Docker bridges on this host'
+  echo "Allowed clients ($ALLOW_FILE):"
+  if [[ -s "$ALLOW_FILE" ]] && grep -qv '^[[:space:]]*\(#.*\)\?$' "$ALLOW_FILE"; then
+    grep -v '^[[:space:]]*\(#.*\)\?$' "$ALLOW_FILE" | sed 's/^/  /'
+  else
+    echo '  (none)'
+  fi
+  echo
+  echo 'Connected now:'
+  local allowed
+  allowed="$(entries | tr '\n' ' ')" || exit 1
+  ss -Htn state established "( sport = :$p )" | awk '{ print $4 }' \
+    | python3 -c '
+import collections, ipaddress, sys
+nets = [ipaddress.IPv4Network(n) for n in sys.argv[1:]]
+counts = collections.Counter()
+for peer in sys.stdin.read().split():
+    host = peer.rsplit(":", 1)[0].strip("[]")
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    counts[host] += 1
+if not counts:
+    print("  (none)")
+for host, n in sorted(counts.items(), key=lambda kv: ipaddress.ip_address(kv[0])):
+    try:
+        ok = any(ipaddress.IPv4Address(host) in net for net in nets)
+    except ValueError:
+        ok = False
+    print("  %-15s  %3d connection%s  %s" % (host, n, "" if n == 1 else "s", "allowed" if ok else "NOT in allowlist"))
+' "${BUILTIN[@]}" $allowed
+}
+
+case "${1:-}" in
+  list) cmd_list ;;
+  add) shift; cmd_add "$@" ;;
+  remove) shift; cmd_remove "$@" ;;
+  apply) cmd_apply ;;
+  off) cmd_off ;;
+  rules) cmd_rules ;;
+  *) sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac

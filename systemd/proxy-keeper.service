@@ -1,0 +1,11 @@
+[Unit]
+Description=proxy-keeper health check and automatic node switch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/proxy-keeper/proxy_keeper.py check --config /etc/proxy-keeper/config.env
+# Exit 1 = unhealthy but below the switch threshold; exit 2 = no working node found.
+SuccessExitStatus=1
+TimeoutStartSec=10min
