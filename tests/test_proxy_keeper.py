@@ -37,8 +37,7 @@ class ParseTests(unittest.TestCase):
     def test_vless_reality(self):
         name, out = pk.parse_uri(VLESS_REALITY)
         self.assertEqual(name, "DE Reality")
-        user = out["settings"]["vnext"][0]["users"][0]
-        self.assertEqual(user, {"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"})
+        self.assertEqual(out["settings"], {"address": "reality.example.com", "port": 443, "id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"})
         reality = out["streamSettings"]["realitySettings"]
         self.assertEqual((reality["publicKey"], reality["shortId"], reality["serverName"]),
                          ("PUBKEY", "ab12", "www.microsoft.com"))
@@ -46,25 +45,25 @@ class ParseTests(unittest.TestCase):
     def test_vless_ws_tls_uses_host_for_sni(self):
         _, out = pk.parse_uri(VLESS_WS_TLS)
         stream = out["streamSettings"]
-        self.assertEqual(stream["wsSettings"], {"path": "/ws", "headers": {"Host": "cdn.example.com"}})
+        self.assertEqual(stream["wsSettings"], {"path": "/ws", "host": "cdn.example.com"})
         self.assertEqual(stream["tlsSettings"]["serverName"], "cdn.example.com")
 
     def test_trojan_defaults_to_tls(self):
         _, out = pk.parse_uri(TROJAN)
-        self.assertEqual(out["settings"]["servers"][0]["password"], "secret")
+        self.assertEqual(out["settings"]["password"], "secret")
         self.assertEqual(out["streamSettings"]["security"], "tls")
 
     def test_vmess_grpc(self):
         name, out = pk.parse_uri(VMESS)
         self.assertEqual(name, "VM grpc")
         self.assertEqual(out["streamSettings"]["grpcSettings"]["serviceName"], "svc")
-        self.assertEqual(out["settings"]["vnext"][0]["port"], 2053)
+        self.assertEqual(out["settings"]["port"], 2053)
 
     def test_shadowsocks_both_forms(self):
         _, out = pk.parse_uri(SS_SIP002)
-        self.assertEqual(out["settings"]["servers"][0]["method"], "chacha20-ietf-poly1305")
+        self.assertEqual(out["settings"]["method"], "chacha20-ietf-poly1305")
         _, out = pk.parse_uri(SS_LEGACY)
-        server = out["settings"]["servers"][0]
+        server = out["settings"]
         self.assertEqual((server["address"], server["port"], server["password"]), ("old.example.com", 8389, "p@ss"))
 
     def test_parse_nodes_skips_broken_dedupes_and_filters(self):
@@ -76,6 +75,17 @@ class ParseTests(unittest.TestCase):
             {"protocol": "vless", "tag": "proxy", "settings": {"vnext": []}}, {"protocol": "freedom"}]}]).encode()
         name, out = pk.parse_uri(pk.decode_subscription(body)[0])
         self.assertEqual((name, out["protocol"], "tag" in out), ("J1", "vless", False))
+
+    def test_json_subscription_old_lists_become_flat(self):
+        vless = {"protocol": "vless", "settings": {"vnext": [
+            {"address": "a.example.com", "port": 443, "users": [{"id": UUID, "encryption": "none"}]}]}}
+        trojan = {"protocol": "trojan", "settings": {"servers": [
+            {"address": "b.example.com", "port": 8443, "password": "x"}]}}
+        body = json.dumps([{"outbounds": [vless]}, {"outbounds": [trojan]}]).encode()
+        outs = [out for _, out in pk.parse_nodes(pk.decode_subscription(body))]
+        self.assertEqual(outs[0]["settings"], {"address": "a.example.com", "port": 443, "id": UUID, "encryption": "none"})
+        self.assertEqual(outs[1]["settings"], {"address": "b.example.com", "port": 8443, "password": "x"})
+        self.assertEqual(pk.outbound_host(outs[1]), "b.example.com:8443")
 
 
 class ConfigTests(unittest.TestCase):
@@ -166,6 +176,7 @@ class CheckFlowTests(unittest.TestCase):
         health = iter([(False, "dead"), (True, "95 ms")])
         state = {}
         with mock.patch.object(pk, "load_subscription", return_value=nodes_uris), \
+                mock.patch.object(pk, "xray_accepts", return_value=True), \
                 mock.patch.object(pk, "probe_nodes", return_value=ranked), \
                 mock.patch.object(pk.subprocess, "call", return_value=0), \
                 mock.patch.object(pk, "_wait_port", return_value=True), \
@@ -176,8 +187,14 @@ class CheckFlowTests(unittest.TestCase):
             live = json.load(handle)
         self.assertEqual(live["outbounds"][0]["protocol"], "trojan")
 
+    def test_node_rejected_by_xray_is_skipped(self):
+        nodes = pk.parse_nodes([TROJAN, VLESS_WS_TLS])
+        with mock.patch.object(pk, "xray_accepts", side_effect=[False, True]):
+            self.assertEqual([name for name, _ in pk.usable_nodes(nodes, self.config)], ["WS"])
+
     def test_no_working_node_keeps_config(self):
         with mock.patch.object(pk, "load_subscription", return_value=[TROJAN]), \
+                mock.patch.object(pk, "xray_accepts", return_value=True), \
                 mock.patch.object(pk, "probe_nodes", return_value=[]):
             self.assertFalse(pk.switch(self.config, {}))
         with open(self.config["XRAY_CONFIG"]) as handle:

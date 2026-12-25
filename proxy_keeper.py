@@ -147,6 +147,17 @@ def _first(query: Dict[str, List[str]], *keys: str, default: str = "") -> str:
     return default
 
 
+def _flat_settings(settings: dict) -> dict:
+    """Outbound settings in the flat form; Xray 26.12 removed the vnext/servers lists."""
+    for key in ("vnext", "servers"):
+        if settings.get(key):
+            server = dict(settings[key][0])
+            users = server.pop("users", None) or [{}]
+            flat = {name: value for name, value in settings.items() if name != key}
+            return {**flat, **server, **users[0]}
+    return settings
+
+
 def _stream_settings(network: str, security: str, params: Dict[str, str]) -> dict:
     network = (network or "tcp").lower()
     if network == "splithttp":
@@ -156,7 +167,7 @@ def _stream_settings(network: str, security: str, params: Dict[str, str]) -> dic
     stream: dict = {"network": network}
     host, path = params.get("host", ""), params.get("path", "")
     if network == "ws":
-        stream["wsSettings"] = {"path": path or "/", **({"headers": {"Host": host}} if host else {})}
+        stream["wsSettings"] = {"path": path or "/", **({"host": host} if host else {})}
     elif network == "grpc":
         stream["grpcSettings"] = {"serviceName": params.get("serviceName", "") or path,
                                   "multiMode": params.get("mode", "") == "multi"}
@@ -207,6 +218,7 @@ def parse_uri(uri: str) -> Tuple[str, dict]:
         outbound = json.loads(uri[5:])
         name = str(outbound.pop("_name", "json"))
         outbound.pop("tag", None)
+        outbound["settings"] = _flat_settings(outbound.get("settings", {}))
         return name, outbound
     scheme = uri.split("://", 1)[0].lower()
     if scheme == "vmess":
@@ -225,18 +237,18 @@ def parse_uri(uri: str) -> Tuple[str, dict]:
                 "encryption": params.get("encryption", "none") or "none"}
         if params.get("flow"):
             user["flow"] = params["flow"]
-        outbound = {"protocol": "vless", "settings": {"vnext": [
-            {"address": parsed.hostname, "port": parsed.port, "users": [user]}]}}
+        outbound = {"protocol": "vless", "settings": {
+            "address": parsed.hostname, "port": parsed.port, **user}}
         outbound["streamSettings"] = _stream_settings(params.get("type", "tcp"), params.get("security", "none"), params)
     elif scheme == "trojan":
-        outbound = {"protocol": "trojan", "settings": {"servers": [
-            {"address": parsed.hostname, "port": parsed.port,
-             "password": urllib.parse.unquote(parsed.username or "")}]}}
+        outbound = {"protocol": "trojan", "settings": {
+            "address": parsed.hostname, "port": parsed.port,
+            "password": urllib.parse.unquote(parsed.username or "")}}
         outbound["streamSettings"] = _stream_settings(params.get("type", "tcp"), params.get("security", "tls"), params)
     elif scheme == "ss":
         method, password = _ss_credentials(uri, parsed)
-        outbound = {"protocol": "shadowsocks", "settings": {"servers": [
-            {"address": parsed.hostname, "port": parsed.port, "method": method, "password": password}]}}
+        outbound = {"protocol": "shadowsocks", "settings": {
+            "address": parsed.hostname, "port": parsed.port, "method": method, "password": password}}
     else:
         raise ValueError("unsupported scheme")
     return name, outbound
@@ -282,20 +294,15 @@ def _parse_vmess(uri: str) -> Tuple[str, dict]:
         "headerType": str(data.get("type", "")),
         "serviceName": str(data.get("path", "")) if data.get("net") == "grpc" else "",
     }
-    user = {"id": data.get("id", ""), "alterId": int(data.get("aid", 0) or 0),
-            "security": data.get("scy", "auto") or "auto"}
-    outbound = {"protocol": "vmess", "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+    user = {"id": data.get("id", ""), "security": data.get("scy", "auto") or "auto"}
+    outbound = {"protocol": "vmess", "settings": {"address": address, "port": port, **user},
                 "streamSettings": _stream_settings(str(data.get("net", "tcp")), str(data.get("tls", "") or "none"), params)}
     return str(data.get("ps", "") or address), outbound
 
 
 def outbound_host(outbound: dict) -> str:
     settings = outbound.get("settings", {})
-    for key in ("vnext", "servers"):
-        if settings.get(key):
-            entry = settings[key][0]
-            return "%s:%s" % (entry.get("address"), entry.get("port"))
-    return "?"
+    return "%s:%s" % (settings["address"], settings.get("port")) if settings.get("address") else "?"
 
 
 def parse_nodes(uris: List[str], include: str = "", exclude: str = "") -> List[Tuple[str, dict]]:
@@ -387,6 +394,27 @@ def egress_ip(proxy: str, config: Dict[str, str], timeout: float) -> Optional[st
 
 def allowed_ips(config: Dict[str, str]) -> List[str]:
     return [ip.strip() for ip in config["EXPECTED_EGRESS_IPS"].split(",") if ip.strip()]
+
+
+def xray_accepts(config: Dict[str, str], outbound: dict) -> bool:
+    """Ask Xray to validate a config holding only this outbound."""
+    with tempfile.TemporaryDirectory(prefix="proxy-keeper-") as workdir:
+        path = os.path.join(workdir, "node.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"outbounds": [outbound]}, handle)
+        return subprocess.call([config["XRAY_BIN"], "run", "-test", "-c", path],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def usable_nodes(nodes: List[Tuple[str, dict]], config: Dict[str, str]) -> List[Tuple[str, dict]]:
+    """Drop nodes this Xray version rejects; one of them would stop the shared probe process."""
+    usable = []
+    for name, outbound in nodes:
+        if xray_accepts(config, outbound):
+            usable.append((name, outbound))
+        else:
+            log("probe: xray rejects the config of %s; skipping it" % name)
+    return usable
 
 
 def probe_nodes(nodes: List[Tuple[str, dict]], config: Dict[str, str],
@@ -549,6 +577,7 @@ def systemctl(*args: str) -> int:
 def switch(config: Dict[str, str], state: dict) -> bool:
     nodes = parse_nodes(load_subscription(config), config["INCLUDE_NAME"], config["EXCLUDE_NAME"])
     log("refresh: %d node(s) parsed" % len(nodes))
+    nodes = usable_nodes(nodes, config)
     ranked = probe_nodes(nodes, config)
     if not ranked:
         log("refresh: no working node; keeping the current config")
@@ -615,6 +644,7 @@ def run_check(config: Dict[str, str], force: bool = False) -> int:
 
 def run_list(config: Dict[str, str]) -> int:
     nodes = parse_nodes(load_subscription(config), config["INCLUDE_NAME"], config["EXCLUDE_NAME"])
+    nodes = usable_nodes(nodes, config)
     ranked = {index: (latency, ip) for latency, index, ip in probe_nodes(nodes, config, show_egress=True)}
     for index, (name, outbound) in enumerate(nodes):
         latency, ip = ranked.get(index, (None, None))
